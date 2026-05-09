@@ -161,8 +161,7 @@ class SessionMemory:
             # assistant 消息含 tool_use block（content 是 list）
             if role == "assistant" and isinstance(content, list):
                 has_tool_use = any(
-                    (isinstance(b, dict) and b.get("type") == "tool_use") or
-                    (hasattr(b, "type") and b.type == "tool_use")
+                    isinstance(b, dict) and b.get("type") == "tool_use"
                     for b in content
                 )
                 if has_tool_use:
@@ -186,8 +185,7 @@ class SessionMemory:
                 if (prev and prev.get("role") == "assistant"
                         and isinstance(prev.get("content"), list)
                         and any(
-                            (isinstance(b, dict) and b.get("type") == "tool_use") or
-                            (hasattr(b, "type") and b.type == "tool_use")
+                            isinstance(b, dict) and b.get("type") == "tool_use"
                             for b in prev["content"]
                         )):
                     clean.append(msg)

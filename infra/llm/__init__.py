@@ -6,9 +6,6 @@ infra/llm — LLM 抽象层
   - 域类型（ContentBlock/Message/ToolSpec/StreamEvent/CompletionResult/...）
   - create_provider_for_role(role) 工厂
   - AnthropicProvider 内置实现
-
-迁移期还导出旧 `LLMClient` / `LLMConfig`（来自 _legacy.py），
-让现有 `from infra.llm import LLMClient` 继续工作；新代码请用 LLMProvider。
 """
 from __future__ import annotations
 
@@ -46,9 +43,6 @@ from infra.llm.protocol import (
 from infra.llm.factory import create_provider_for_role
 from infra.llm.providers.anthropic import AnthropicConfig, AnthropicProvider
 
-# ── Legacy 兼容（迁移期保留）────────────────────────────────────────────────
-from infra.llm._legacy import LLMClient, LLMConfig
-
 __all__ = [
     # Domain types
     "CacheSegment", "CompletionResult", "ContentBlock", "Message", "MessageEnd",
@@ -59,6 +53,4 @@ __all__ = [
     "CallParams", "Capability", "LLMProvider", "ThinkingMode", "collect_final",
     # Factory & providers
     "AnthropicConfig", "AnthropicProvider", "create_provider_for_role",
-    # Legacy
-    "LLMClient", "LLMConfig",
 ]

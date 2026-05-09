@@ -3,18 +3,20 @@ agent/summarizer.py — 长期摘要触发器
 
 职责:
   - 判断是否需要触发摘要（memory.needs_summarization()）
-  - 调用 LLM 生成新摘要
+  - 调用 LLMProvider.complete() 生成新摘要
   - 更新 memory 并记录指标
 
 与 agent/loop.py 解耦：loop 在每轮结束时调用 summarizer.maybe_update()，
 不需要知道摘要的生成逻辑。
+
+Provider 注入：可以是任何 LLMProvider 实现（Anthropic / 未来的 OpenAI 等），
+用 create_provider_for_role("summarizer") 构造，缺省回退到 main 模型。
 """
 from __future__ import annotations
 
 import time
-from typing import Optional
 
-from infra.llm import LLMClient
+from infra.llm import CallParams, LLMProvider, Message, TextBlock
 from memory.session import SessionMemory
 from observe.metrics import recorder
 
@@ -45,7 +47,7 @@ class Summarizer:
     如果不需要摘要，直接返回；如果需要，生成并持久化。
     """
 
-    def __init__(self, llm: LLMClient):
+    def __init__(self, llm: LLMProvider):
         self._llm = llm
 
     def maybe_update(
@@ -56,27 +58,25 @@ class Summarizer:
         """
         如果满足触发条件，生成并保存新的长期摘要。
 
-        Args:
-            memory: 当前会话记忆对象
-            turn_ctx: MetricsRecorder 的 turn context（用于标记 summarization 事件）
-
         Returns:
             True  — 触发了摘要更新
-            False — 不需要更新
+            False — 不需要更新或失败
         """
         if not memory.needs_summarization() or not memory.short_term:
             return False
 
         t0 = time.perf_counter()
         try:
-            msgs = self._build_messages(memory)
-            response = self._llm.create(
+            messages = self._build_messages(memory)
+            result = self._llm.complete(CallParams(
                 system=SUMMARIZE_SYSTEM,
-                messages=msgs,
+                messages=messages,
+                tools=[],
                 max_tokens=1024,
-            )
+                thinking=None,
+            ))
             summary_text = "".join(
-                b.text for b in response.content if hasattr(b, "text")
+                b.text for b in result.content if isinstance(b, TextBlock)
             ).strip()
 
             if not summary_text:
@@ -97,18 +97,21 @@ class Summarizer:
             return False
 
     @staticmethod
-    def _build_messages(memory: SessionMemory) -> list[dict]:
-        msgs: list[dict] = []
+    def _build_messages(memory: SessionMemory) -> list[Message]:
+        msgs: list[Message] = []
         if memory.long_term_summary:
-            msgs.append({
-                "role": "user",
-                "content": (
+            msgs.append(Message(
+                role="user",
+                content=(
                     "Previous summary:\n\n"
                     + memory.long_term_summary
                     + "\n\nHere are the most recent conversation turns:"
                 ),
-            })
-            msgs.append({"role": "assistant", "content": "Understood."})
-        msgs.extend(memory.short_term)
-        msgs.append({"role": "user", "content": SUMMARIZE_PROMPT})
+            ))
+            msgs.append(Message(role="assistant", content="Understood."))
+        # short_term 中的 dict 形态消息直接透传给 provider；
+        # AnthropicProvider 在 _message_to_anthropic 中会把 dict content item 原样传给 SDK
+        for raw in memory.short_term:
+            msgs.append(Message(role=raw["role"], content=raw["content"]))
+        msgs.append(Message(role="user", content=SUMMARIZE_PROMPT))
         return msgs

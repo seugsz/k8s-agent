@@ -4,25 +4,30 @@ agent/loop.py — K8sAgent ReAct 对话循环
 编排层，负责:
   1. 维护多轮对话状态（调 memory 层）
   2. 动态构建 system prompt（调 memory/prompt 层）
-  3. 调用 LLM（调 infra/llm 层）
+  3. 调用 LLM Provider（调 infra/llm 层）
   4. 派发工具调用（调 agent/tools 层）
   5. 解析 memory-update block（调 core/validation 层）
   6. 触发长期摘要（调 agent/summarizer 层）
   7. 记录指标（调 observe/metrics 层）
 
-不包含: kubectl 细节、JSON 格式、安全规则、prompt 格式 ——这些全在子层。
+不依赖任何具体 LLM SDK：只通过 LLMProvider Protocol + 域类型与模型交互。
 """
 from __future__ import annotations
 
 import re
-from typing import Generator, Optional
+from typing import Any, Generator, Iterable, Optional
 
 from core.validation import validate_memory_block, MemoryUpdateBlock
-from infra.llm import LLMClient, LLMConfig
+from infra.llm import (
+    CallParams, ContentBlock, LLMProvider, Message, MessageEnd,
+    TextBlock, TextDelta, ThinkingBlock, ThinkingMode,
+    ToolCallBlock, ToolCallStart, ToolResultBlock, Usage,
+    create_provider_for_role,
+)
 from infra.kubectl import run_kubectl
 from memory.session import SessionMemory
 from memory.prompt import build_system_prompt
-from agent.tools import ALL_TOOLS, ToolDispatcher
+from agent.tools import ALL_TOOL_SPECS, ToolDispatcher
 from agent.summarizer import Summarizer
 from observe.metrics import recorder
 
@@ -180,6 +185,39 @@ def _apply_memory_updates(
         memory.set_open_questions(all_questions)
 
 
+# ── 域类型 ↔ 持久化 dict 的转换 ───────────────────────────────────────────────
+
+def _blocks_to_dict_list(blocks: Iterable[ContentBlock]) -> list[dict]:
+    """
+    list[ContentBlock] → list[dict]，写入 short_term 前调用。
+
+    JSON 友好；与现有 short_term tool_result dict 形态对齐；
+    跨 session resume 后能再次喂回 provider（AnthropicProvider 接受 dict 形态 content item）。
+    """
+    out: list[dict] = []
+    for b in blocks:
+        if isinstance(b, TextBlock):
+            out.append({"type": "text", "text": b.text})
+        elif isinstance(b, ToolCallBlock):
+            out.append({
+                "type": "tool_use",
+                "id": b.id,
+                "name": b.name,
+                "input": b.input,
+            })
+        elif isinstance(b, ThinkingBlock):
+            d: dict = {"type": "thinking", "thinking": b.text}
+            if b.signature:
+                d["signature"] = b.signature
+            out.append(d)
+    return out
+
+
+def _to_provider_message(raw: dict) -> Message:
+    """short_term 中的 dict → Message（content 透传，由 provider 负责适配）。"""
+    return Message(role=raw["role"], content=raw["content"])
+
+
 # ── K8sAgent ──────────────────────────────────────────────────────────────────
 
 class K8sAgent:
@@ -187,20 +225,23 @@ class K8sAgent:
     ReAct 对话循环。
 
     依赖注入: memory, llm 都可以在测试中替换为 mock，
-    不需要真实的 kubectl 或 Claude API。
+    不需要真实的 kubectl 或 LLM API。
     """
 
     def __init__(
         self,
         memory: SessionMemory,
-        llm: LLMClient,
+        llm: LLMProvider,
         max_iterations: int = 20,
     ):
         self.mem = memory
         self.llm = llm
         self.max_iterations = max_iterations
         self._dispatcher = ToolDispatcher(memory.session_id)
-        self._summarizer = Summarizer(llm)
+        self._summarizer = Summarizer(create_provider_for_role(
+            "summarizer",
+            model_override=llm.model,  # 缺省 summarizer 跟随主模型
+        ))
         self._seed_cluster_context()
 
     # ── 工厂方法 ──────────────────────────────────────────────────────────────
@@ -215,14 +256,14 @@ class K8sAgent:
         auth_token: Optional[str] = None,
         base_url: Optional[str] = None,
     ) -> "K8sAgent":
-        cfg = LLMConfig.from_env(
-            model=model,
+        llm = create_provider_for_role(
+            "main",
+            model_override=model,
             api_key=api_key,
             auth_token=auth_token,
             base_url=base_url,
         )
-        mem = SessionMemory.new(model=model)
-        llm = LLMClient(cfg)
+        mem = SessionMemory.new(model=llm.model)
         return cls(mem, llm, max_iterations)
 
     @classmethod
@@ -235,13 +276,13 @@ class K8sAgent:
         base_url: Optional[str] = None,
     ) -> "K8sAgent":
         mem = SessionMemory.resume(session_id)
-        cfg = LLMConfig.from_env(
-            model=mem.model,
+        llm = create_provider_for_role(
+            "main",
+            model_override=mem.model,
             api_key=api_key,
             auth_token=auth_token,
             base_url=base_url,
         )
-        llm = LLMClient(cfg)
         return cls(mem, llm, max_iterations)
 
     # ── 公开 API ──────────────────────────────────────────────────────────────
@@ -273,15 +314,13 @@ class K8sAgent:
         self.mem.append_messages([{"role": "user", "content": user_message}])
         recorder.set_session_turns(self.mem.turn_count)
 
-    def _system_prompt(self) -> str:
-        return build_system_prompt(STATIC_RULES, self.mem)
-
-    def _stream_call(self, messages: list[dict]):
-        return self.llm.stream(
-            system=self._system_prompt(),
-            messages=messages,
-            tools=ALL_TOOLS,
-            thinking={"type": "adaptive"},
+    def _build_call_params(self, messages: list[dict]) -> CallParams:
+        return CallParams(
+            system=build_system_prompt(STATIC_RULES, self.mem),
+            messages=[_to_provider_message(m) for m in messages],
+            tools=ALL_TOOL_SPECS,
+            max_tokens=8192,
+            thinking=ThinkingMode.AUTO,
         )
 
     # ── 内部：非流式 ReAct 循环 ───────────────────────────────────────────────
@@ -291,15 +330,19 @@ class K8sAgent:
         tool_index = 0
 
         for _ in range(self.max_iterations):
-            with self._stream_call(self.mem.short_term + new_msgs) as stream:
-                response = stream.get_final_message()
+            # 把流跑完，从 MessageEnd 拿到完整 content + usage
+            final: Optional[MessageEnd] = None
+            for event in self.llm.stream(self._build_call_params(self.mem.short_term + new_msgs)):
+                if isinstance(event, MessageEnd):
+                    final = event
+            assert final is not None, "stream ended without MessageEnd"
 
-            self._account_tokens(response, turn_ctx)
-            tool_blocks = [b for b in response.content if b.type == "tool_use"]
-            text_blocks = [b for b in response.content if b.type == "text"]
-            full_text = "\n".join(b.text for b in text_blocks)
+            self._account_tokens(final.usage, turn_ctx)
+            content = final.content
+            full_text = "\n".join(b.text for b in content if isinstance(b, TextBlock))
+            tool_blocks = [b for b in content if isinstance(b, ToolCallBlock)]
 
-            new_msgs.append({"role": "assistant", "content": response.content})
+            new_msgs.append({"role": "assistant", "content": _blocks_to_dict_list(content)})
             self._process_memory_updates(full_text, turn_ctx)
 
             if not tool_blocks:
@@ -320,25 +363,20 @@ class K8sAgent:
         tool_index = 0
 
         for _ in range(self.max_iterations):
-            tool_blocks = []
-            text_chunks: list[str] = []
+            final: Optional[MessageEnd] = None
+            for event in self.llm.stream(self._build_call_params(self.mem.short_term + new_msgs)):
+                if isinstance(event, TextDelta):
+                    yield event.text
+                elif isinstance(event, MessageEnd):
+                    final = event
+            assert final is not None, "stream ended without MessageEnd"
 
-            with self._stream_call(self.mem.short_term + new_msgs) as stream:
-                for event in stream:
-                    if event.type == "content_block_delta":
-                        delta = event.delta
-                        if hasattr(delta, "text"):
-                            yield delta.text
-                            text_chunks.append(delta.text)
-                response = stream.get_final_message()
+            self._account_tokens(final.usage, turn_ctx)
+            content = final.content
+            full_text = "".join(b.text for b in content if isinstance(b, TextBlock))
+            tool_blocks = [b for b in content if isinstance(b, ToolCallBlock)]
 
-            self._account_tokens(response, turn_ctx)
-            full_text = "".join(text_chunks)
-            for block in response.content:
-                if block.type == "tool_use":
-                    tool_blocks.append(block)
-
-            new_msgs.append({"role": "assistant", "content": response.content})
+            new_msgs.append({"role": "assistant", "content": _blocks_to_dict_list(content)})
             self._process_memory_updates(full_text, turn_ctx)
 
             if not tool_blocks:
@@ -357,9 +395,9 @@ class K8sAgent:
     # ── 内部：工具执行 ────────────────────────────────────────────────────────
 
     def _execute_tools(
-        self, tool_blocks: list, tool_index: int, turn_ctx
+        self, tool_blocks: list[ToolCallBlock], tool_index: int, turn_ctx
     ) -> tuple[list[dict], int]:
-        results = []
+        results: list[dict] = []
         for block in tool_blocks:
             dr = self._dispatcher.dispatch(
                 block.name, block.input,
@@ -387,12 +425,13 @@ class K8sAgent:
                 _apply_memory_updates(self.mem, updates, turn_ctx)
 
     @staticmethod
-    def _account_tokens(response, turn_ctx) -> None:
-        if hasattr(response, "usage") and response.usage:
-            turn_ctx.add_tokens(
-                input=getattr(response.usage, "input_tokens", 0),
-                output=getattr(response.usage, "output_tokens", 0),
-            )
+    def _account_tokens(usage: Usage, turn_ctx) -> None:
+        turn_ctx.add_tokens(
+            input=usage.input_tokens,
+            output=usage.output_tokens,
+            cache_read=usage.cache_read_tokens,
+            cache_creation=usage.cache_creation_tokens,
+        )
 
     def _seed_cluster_context(self) -> None:
         if self.mem.working_memory.get("cluster_context"):
@@ -404,3 +443,5 @@ class K8sAgent:
                 self.mem.set_cluster_context(ctx)
         except Exception:
             pass
+
+

@@ -93,6 +93,8 @@ class TurnEvent:
     output_tokens: int
     memory_updates: int
     summarization_triggered: bool
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     event: str = "turn_complete"
     timestamp: str = field(default_factory=_now_iso)
 
@@ -234,15 +236,22 @@ class _TurnContext:
         self._tool_retries = 0
         self._input_tokens = 0
         self._output_tokens = 0
+        self._cache_read_tokens = 0
+        self._cache_creation_tokens = 0
         self._memory_updates = 0
         self._summarization = False
 
-    def add_tokens(self, *, input: int = 0, output: int = 0) -> None:
+    def add_tokens(self, *, input: int = 0, output: int = 0,
+                   cache_read: int = 0, cache_creation: int = 0) -> None:
         self._input_tokens += input
         self._output_tokens += output
+        self._cache_read_tokens += cache_read
+        self._cache_creation_tokens += cache_creation
         if _PROM_AVAILABLE:
             if input: _prom_tokens.labels(direction="input").inc(input)
             if output: _prom_tokens.labels(direction="output").inc(output)
+            if cache_read: _prom_tokens.labels(direction="cache_read").inc(cache_read)
+            if cache_creation: _prom_tokens.labels(direction="cache_creation").inc(cache_creation)
 
     def mark_tool_call(self, is_error: bool, is_retry: bool = False) -> None:
         self._tool_calls += 1
@@ -264,6 +273,8 @@ class _TurnContext:
             tool_calls=self._tool_calls, tool_errors=self._tool_errors,
             tool_retries=self._tool_retries,
             input_tokens=self._input_tokens, output_tokens=self._output_tokens,
+            cache_read_tokens=self._cache_read_tokens,
+            cache_creation_tokens=self._cache_creation_tokens,
             memory_updates=self._memory_updates,
             summarization_triggered=self._summarization,
         )))

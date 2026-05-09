@@ -2,7 +2,8 @@
 agent/tools.py — 工具定义与派发
 
 包含:
-  ALL_TOOLS          : 发给 Claude 的 tool schema 列表
+  ALL_TOOLS          : 原始 dict 列表（向后兼容，旧代码可能引用）
+  ALL_TOOL_SPECS     : vendor-neutral ToolSpec 列表，主循环直接传给 LLMProvider
   ToolDispatcher     : 封装 验证 → 安全检查 → 执行 → 指标 的完整流水线
 """
 from __future__ import annotations
@@ -13,6 +14,7 @@ from core.models import DispatchResult
 from core.safety import SafetyError, check_kubectl_command, check_exec_command
 from core.validation import validate_tool_input
 from infra.kubectl import run_kubectl, run_kubectl_exec
+from infra.llm import ToolSpec
 from observe.metrics import recorder
 
 # ── Claude tool schemas ────────────────────────────────────────────────────────
@@ -62,6 +64,12 @@ KUBECTL_EXEC_TOOL: dict[str, Any] = {
 }
 
 ALL_TOOLS: list[dict[str, Any]] = [KUBECTL_RUN_TOOL, KUBECTL_EXEC_TOOL]
+
+# Vendor-neutral 形态：直接传给 LLMProvider.stream / complete
+ALL_TOOL_SPECS: list[ToolSpec] = [
+    ToolSpec(name=t["name"], description=t["description"], input_schema=t["input_schema"])
+    for t in ALL_TOOLS
+]
 
 
 # ── Tool dispatcher ────────────────────────────────────────────────────────────
