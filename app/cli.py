@@ -191,6 +191,16 @@ def _require_retriever():
     return r
 
 
+def _print_progress(done: int, total: int) -> None:
+    bar_len = 30
+    filled = int(bar_len * done / total) if total else 0
+    bar = "█" * filled + "░" * (bar_len - filled)
+    pct = (done / total * 100) if total else 0
+    click.echo(f"\r  [{bar}] {done}/{total} ({pct:.1f}%)", nl=False)
+    if done >= total:
+        click.echo()  # 完成后换行
+
+
 def _cmd_ingest_k8s_docs(repo_path: str) -> None:
     """扫描 kubernetes/website 仓库切片入库。"""
     from infra.retriever.ingest.k8s_docs import k8s_docs_to_documents
@@ -202,8 +212,13 @@ def _cmd_ingest_k8s_docs(repo_path: str) -> None:
         click.echo(yellow("未找到可入库的 .md 文件（请确认是 kubernetes/website 仓库根目录）"))
         return
 
-    click.echo(cyan(f"准备入库 {len(docs)} 条文档（embedding 计算中，请耐心）..."))
-    n = retriever.ingest(docs)
+    click.echo(cyan(f"准备入库 {len(docs)} 条文档（embedding 计算中）..."))
+    try:
+        n = retriever.ingest(docs, progress=_print_progress)
+    except Exception as e:
+        click.echo()
+        click.echo(red(f"[ERROR] 入库失败：{e}"))
+        sys.exit(1)
     click.echo(green(f"✓ 入库完成：{n} 条"))
     click.echo(dim(f"  runbook 当前总数：{retriever.store.count()}"))
 
@@ -225,8 +240,13 @@ def _cmd_ingest_session(session_id: str) -> None:
                           f"（需 notes 非空 + status 非空）"))
         return
 
-    click.echo(cyan(f"入库 {len(docs)} 条经验（embedding 计算中）..."))
-    n = retriever.ingest(docs)
+    click.echo(cyan(f"入库 {len(docs)} 条经验..."))
+    try:
+        n = retriever.ingest(docs, progress=_print_progress if len(docs) > 10 else None)
+    except Exception as e:
+        click.echo()
+        click.echo(red(f"[ERROR] 入库失败：{e}"))
+        sys.exit(1)
     click.echo(green(f"✓ 入库完成：{n} 条"))
 
 

@@ -9,14 +9,16 @@ infra/retriever/retriever.py — Retriever facade
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
-from infra.retriever.embedder import DashScopeEmbedder
+from infra.retriever.embedder import DashScopeEmbedder, BATCH_SIZE as EMBED_BATCH_SIZE
 from infra.retriever.reranker import DashScopeReranker
 from infra.retriever.store import ChromaStore
 from infra.retriever.types import (
     Document, RankedResult, Retrieved, RetrieverConfig,
 )
+
+ProgressFn = Callable[[int, int], None]  # (done, total)
 
 
 class Retriever:
@@ -30,13 +32,28 @@ class Retriever:
 
     # ── 入库 ───────────────────────────────────────────────────────────────────
 
-    def ingest(self, docs: list[Document]) -> int:
-        """批量入库：embed → store.add。返回入库条数。失败抛异常给调用方决定容错。"""
+    def ingest(self, docs: list[Document],
+               progress: Optional[ProgressFn] = None) -> int:
+        """
+        批量入库：embed → store.add。
+
+        progress(done, total) 在每个 embedding 批次完成后回调，
+        让长任务（如 K8s 文档全量入库 1000+ 条）能向用户展示进度。
+
+        失败抛异常给调用方决定容错。
+        """
         if not docs:
             return 0
-        embeddings = self._embedder.embed_batch([d.text for d in docs])
-        self._store.add(docs, embeddings)
-        return len(docs)
+        total = len(docs)
+
+        # 分批处理，每批结束都既 embed 又 store.add，避免一次性持有所有 embedding
+        for start in range(0, total, EMBED_BATCH_SIZE):
+            chunk = docs[start : start + EMBED_BATCH_SIZE]
+            embs = self._embedder.embed_batch([d.text for d in chunk])
+            self._store.add(chunk, embs)
+            if progress:
+                progress(min(start + len(chunk), total), total)
+        return total
 
     def ingest_session(self, memory) -> int:
         """

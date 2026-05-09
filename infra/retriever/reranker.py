@@ -55,7 +55,15 @@ class DashScopeReranker:
             },
         }
         response = self._client.post(RERANK_PATH, json=payload)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            body = e.response.text[:500] if e.response is not None else ""
+            raise RuntimeError(
+                f"DashScope rerank HTTP {e.response.status_code} "
+                f"on {len(documents)} documents: {body}"
+            ) from e
+
         body = response.json()
 
         if "code" in body and body.get("code"):
