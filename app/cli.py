@@ -6,8 +6,16 @@ Modes:
   python -m app.cli --resume <session-id>   # 恢复会话 REPL
   python -m app.cli --list-sessions         # 列出所有会话
   python -m app.cli "查看所有 pod"           # 单次查询
+
+RAG management (need DASHSCOPE_API_KEY):
+  python -m app.cli --ingest-k8s-docs /path/to/website  # 入库 K8s 官方文档
+  python -m app.cli --ingest-session <session-id>       # 手动入库某个 session
+  python -m app.cli --runbook stats                     # runbook 来源分布
+  python -m app.cli --runbook list                      # 列出条目
+  python -m app.cli --runbook clear                     # 清空（不可逆）
 """
 
+from pathlib import Path
 import sys
 import click
 
@@ -169,6 +177,101 @@ def run_repl(agent: K8sAgent) -> None:
             click.echo("\n")
 
 
+# ── RAG 管理子命令 ─────────────────────────────────────────────────────────────
+
+def _require_retriever():
+    """获取 retriever；未配置 DASHSCOPE_API_KEY 时打印错误并退出。"""
+    from infra.retriever import create_retriever_if_enabled
+    r = create_retriever_if_enabled()
+    if r is None:
+        click.echo(red("[ERROR] RAG 未启用"))
+        click.echo(dim("请设置 DASHSCOPE_API_KEY 环境变量；"
+                       "或检查 K8S_AGENT_RAG_DISABLED 是否被设为 true。"))
+        sys.exit(1)
+    return r
+
+
+def _cmd_ingest_k8s_docs(repo_path: str) -> None:
+    """扫描 kubernetes/website 仓库切片入库。"""
+    from infra.retriever.ingest.k8s_docs import k8s_docs_to_documents
+    retriever = _require_retriever()
+
+    click.echo(cyan(f"扫描 {repo_path} ..."))
+    docs = k8s_docs_to_documents(Path(repo_path))
+    if not docs:
+        click.echo(yellow("未找到可入库的 .md 文件（请确认是 kubernetes/website 仓库根目录）"))
+        return
+
+    click.echo(cyan(f"准备入库 {len(docs)} 条文档（embedding 计算中，请耐心）..."))
+    n = retriever.ingest(docs)
+    click.echo(green(f"✓ 入库完成：{n} 条"))
+    click.echo(dim(f"  runbook 当前总数：{retriever.store.count()}"))
+
+
+def _cmd_ingest_session(session_id: str) -> None:
+    """手动入库指定 session 的工作记忆。"""
+    from infra.retriever.ingest.session import session_to_documents
+    retriever = _require_retriever()
+
+    try:
+        mem = SessionMemory.resume(session_id)
+    except FileNotFoundError as e:
+        click.echo(red(f"[ERROR] {e}"))
+        sys.exit(1)
+
+    docs = session_to_documents(mem)
+    if not docs:
+        click.echo(yellow(f"会话 {session_id} 中没有满足入库条件的资源"
+                          f"（需 notes 非空 + status 非空）"))
+        return
+
+    click.echo(cyan(f"入库 {len(docs)} 条经验（embedding 计算中）..."))
+    n = retriever.ingest(docs)
+    click.echo(green(f"✓ 入库完成：{n} 条"))
+
+
+def _cmd_runbook(action: str) -> None:
+    retriever = _require_retriever()
+    store = retriever.store
+
+    if action == "stats":
+        total = store.count()
+        k8s_docs = store.count(source="k8s_docs")
+        sess = store.count(source="session")
+        click.echo()
+        click.echo(f"  Runbook 路径: {retriever.config.db_path}")
+        click.echo(f"  总条目数    : {total}")
+        click.echo(f"    k8s_docs  : {k8s_docs}")
+        click.echo(f"    session   : {sess}")
+        click.echo()
+        return
+
+    if action == "list":
+        docs = store.list_documents(limit=50)
+        if not docs:
+            click.echo("Runbook 是空的。")
+            return
+        click.echo()
+        click.echo(f"{'ID':<18} {'SOURCE':<10} {'PREVIEW'}")
+        click.echo("─" * 88)
+        for d in docs:
+            preview = d.text.replace("\n", " ")[:50]
+            click.echo(f"{d.id:<18} {d.source:<10} {preview}")
+        click.echo(dim(f"\n  共 {len(docs)} 条（最多显示 50；总数见 --runbook stats）"))
+        return
+
+    if action == "clear":
+        n_before = store.count()
+        if n_before == 0:
+            click.echo("Runbook 已经是空的。")
+            return
+        click.confirm(red(f"确认清空 runbook 全部 {n_before} 条记录？此操作不可逆"),
+                      abort=True)
+        n = store.clear()
+        click.echo(green(f"✓ 已删除 {n} 条记录"))
+        return
+
+
 # ── CLI entry point ────────────────────────────────────────────────────────────
 
 @click.command(context_settings={"ignore_unknown_options": True})
@@ -186,10 +289,32 @@ def run_repl(agent: K8sAgent) -> None:
               help="Resume an existing session.")
 @click.option("--list-sessions", "list_sessions", is_flag=True, default=False,
               help="List all saved sessions and exit.")
+@click.option("--ingest-k8s-docs", "ingest_k8s_docs",
+              type=click.Path(exists=True, file_okay=False),
+              default=None, metavar="WEBSITE_REPO",
+              help="Ingest K8s docs from a kubernetes/website repo checkout (e.g. /path/to/website).")
+@click.option("--ingest-session", "ingest_session_id",
+              default=None, metavar="SESSION_ID",
+              help="Ingest a specific session's working memory into the runbook.")
+@click.option("--runbook", "runbook_action",
+              type=click.Choice(["list", "stats", "clear"]),
+              default=None,
+              help="Manage runbook: list summary, stats counts, clear delete all.")
 def main(query, model, max_iterations, no_stream,
          api_key, auth_token, base_url,
-         resume_id, list_sessions):
-    """K8s Agent — 自然语言 Kubernetes 助手（分层架构 · 三层持久记忆）"""
+         resume_id, list_sessions,
+         ingest_k8s_docs, ingest_session_id, runbook_action):
+    """K8s Agent — 自然语言 Kubernetes 助手（分层架构 · 三层持久记忆 · RAG）"""
+
+    if ingest_k8s_docs:
+        _cmd_ingest_k8s_docs(ingest_k8s_docs)
+        return
+    if ingest_session_id:
+        _cmd_ingest_session(ingest_session_id)
+        return
+    if runbook_action:
+        _cmd_runbook(runbook_action)
+        return
 
     if list_sessions:
         sessions = SessionMemory.list_sessions()

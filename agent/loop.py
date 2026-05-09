@@ -25,9 +25,10 @@ from infra.llm import (
     create_provider_for_role,
 )
 from infra.kubectl import run_kubectl
+from infra.retriever import Retriever, create_retriever_if_enabled
 from memory.session import SessionMemory
 from memory.prompt import build_system_prompt
-from agent.tools import ALL_TOOL_SPECS, ToolDispatcher
+from agent.tools import ToolDispatcher, build_tool_specs
 from agent.summarizer import Summarizer
 from observe.metrics import recorder
 
@@ -85,6 +86,15 @@ For every tool call:
 4. kubectl logs [--previous] → crash messages.
 5. Synthesise all layers: long-term + working memory + new findings.
 6. Propose concrete next steps.
+
+━━━ KNOWLEDGE BASE (when available) ━━━
+If the `search_runbook` tool is registered, use it BEFORE forming a deep diagnosis when:
+- The error message contains unfamiliar terms (e.g. obscure kubelet codes, vendor-specific server messages).
+- You suspect a recurring pattern that may have been seen in past sessions.
+- You're about to recommend a non-trivial fix and want to verify against documentation.
+DO NOT call search_runbook for trivial queries (list pods, describe a known resource).
+Treat past-session results (source: session) as hints — verify against current cluster state.
+Treat k8s_docs results as authoritative documentation.
 
 ━━━ ERROR PATTERN RECOGNITION ━━━
 When reading event messages, ALWAYS read the FULL text before concluding.
@@ -233,11 +243,14 @@ class K8sAgent:
         memory: SessionMemory,
         llm: LLMProvider,
         max_iterations: int = 20,
+        retriever: Optional[Retriever] = None,
     ):
         self.mem = memory
         self.llm = llm
         self.max_iterations = max_iterations
-        self._dispatcher = ToolDispatcher(memory.session_id)
+        self.retriever = retriever
+        self._dispatcher = ToolDispatcher(memory.session_id, retriever=retriever)
+        self._tool_specs = build_tool_specs(retriever_enabled=retriever is not None)
         self._summarizer = Summarizer(create_provider_for_role(
             "summarizer",
             model_override=llm.model,  # 缺省 summarizer 跟随主模型
@@ -264,7 +277,8 @@ class K8sAgent:
             base_url=base_url,
         )
         mem = SessionMemory.new(model=llm.model)
-        return cls(mem, llm, max_iterations)
+        retriever = create_retriever_if_enabled()
+        return cls(mem, llm, max_iterations, retriever=retriever)
 
     @classmethod
     def resume_session(
@@ -283,7 +297,8 @@ class K8sAgent:
             auth_token=auth_token,
             base_url=base_url,
         )
-        return cls(mem, llm, max_iterations)
+        retriever = create_retriever_if_enabled()
+        return cls(mem, llm, max_iterations, retriever=retriever)
 
     # ── 公开 API ──────────────────────────────────────────────────────────────
 
@@ -318,7 +333,7 @@ class K8sAgent:
         return CallParams(
             system=build_system_prompt(STATIC_RULES, self.mem),
             messages=[_to_provider_message(m) for m in messages],
-            tools=ALL_TOOL_SPECS,
+            tools=self._tool_specs,
             max_tokens=8192,
             thinking=ThinkingMode.AUTO,
         )
@@ -348,6 +363,7 @@ class K8sAgent:
             if not tool_blocks:
                 self.mem.append_messages(new_msgs)
                 self._summarizer.maybe_update(self.mem, turn_ctx)
+                self._maybe_ingest_to_runbook()
                 return full_text
 
             tool_results, tool_index = self._execute_tools(tool_blocks, tool_index, turn_ctx)
@@ -380,7 +396,10 @@ class K8sAgent:
             self._process_memory_updates(full_text, turn_ctx)
 
             if not tool_blocks:
-                break
+                self.mem.append_messages(new_msgs)
+                self._summarizer.maybe_update(self.mem, turn_ctx)
+                self._maybe_ingest_to_runbook()
+                return
 
             for block in tool_blocks:
                 cmd = block.input.get("command", block.name)
@@ -389,6 +408,7 @@ class K8sAgent:
             tool_results, tool_index = self._execute_tools(tool_blocks, tool_index, turn_ctx)
             new_msgs.append({"role": "user", "content": tool_results})
 
+        # 达到 max_iterations 退出 — 不入库（避免半成品）
         self.mem.append_messages(new_msgs)
         self._summarizer.maybe_update(self.mem, turn_ctx)
 
@@ -423,6 +443,14 @@ class K8sAgent:
             updates = _parse_memory_updates(text, self.session_id)
             if updates:
                 _apply_memory_updates(self.mem, updates, turn_ctx)
+
+    def _maybe_ingest_to_runbook(self) -> None:
+        """
+        主循环自然结束时把当前 session 的 working_memory 入库。
+        无 retriever / 入库失败都不影响主流程（Retriever.ingest_session 内部已 try/except）。
+        """
+        if self.retriever is not None:
+            self.retriever.ingest_session(self.mem)
 
     @staticmethod
     def _account_tokens(usage: Usage, turn_ctx) -> None:

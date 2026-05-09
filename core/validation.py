@@ -11,7 +11,7 @@ Validates:
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -76,6 +76,21 @@ class KubectlExecInput(BaseModel):
         return v
 
 
+class SearchRunbookInput(BaseModel):
+    """Input schema for the search_runbook RAG tool."""
+    query: str = Field(..., min_length=1, max_length=2048)
+    source: Literal["k8s_docs", "session", "any"] = "any"
+    top_k: int = Field(default=5, ge=1, le=10)
+
+    @field_validator("query")
+    @classmethod
+    def strip_query(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("query must not be empty")
+        return v
+
+
 def validate_tool_input(tool_name: str, raw: dict) -> tuple[Any, Optional[str]]:
     """
     Validate tool input from Claude.
@@ -89,6 +104,8 @@ def validate_tool_input(tool_name: str, raw: dict) -> tuple[Any, Optional[str]]:
             return KubectlRunInput(**raw), None
         elif tool_name == "kubectl_exec":
             return KubectlExecInput(**raw), None
+        elif tool_name == "search_runbook":
+            return SearchRunbookInput(**raw), None
         else:
             return None, f"Unknown tool: {tool_name}"
     except Exception as e:
