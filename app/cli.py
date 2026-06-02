@@ -20,7 +20,6 @@ import sys
 import click
 
 from agent.loop import K8sAgent
-from memory.session import SessionMemory
 from observe.metrics import recorder
 
 # ── ANSI helpers ───────────────────────────────────────────────────────────────
@@ -229,7 +228,7 @@ def _cmd_ingest_session(session_id: str) -> None:
     retriever = _require_retriever()
 
     try:
-        mem = SessionMemory.resume(session_id)
+        mem = K8sAgent.working_memory_view(session_id)
     except FileNotFoundError as e:
         click.echo(red(f"[ERROR] {e}"))
         sys.exit(1)
@@ -337,7 +336,7 @@ def main(query, model, max_iterations, no_stream,
         return
 
     if list_sessions:
-        sessions = SessionMemory.list_sessions()
+        sessions = K8sAgent.list_sessions()
         if not sessions:
             click.echo("没有保存的会话。")
             return

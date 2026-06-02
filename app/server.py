@@ -28,7 +28,6 @@ from fastapi.responses import StreamingResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from agent.loop import K8sAgent
-from memory.session import SessionMemory
 from observe.metrics import recorder, _PROM_AVAILABLE
 
 app = FastAPI(
@@ -126,7 +125,7 @@ async def recent_metrics(n: int = Query(default=50, ge=1, le=1000)):
 
 @app.get("/sessions")
 async def list_sessions():
-    return {"sessions": SessionMemory.list_sessions()}
+    return {"sessions": K8sAgent.list_sessions()}
 
 
 @app.post("/sessions", response_model=CreateSessionResponse)
